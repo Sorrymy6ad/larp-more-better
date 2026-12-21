@@ -992,6 +992,37 @@ try {
         Assert-Equal $true ($launcher.Extent.Text.Contains("Set-GameChoice 'desired_fps' '30'"))
     }
 
+    Test-Case 'an update adds the lockpick rows once, whether a player wrote them by name or by hash' {
+        . (Get-TestFunction $launcher 'Get-BindingKeyId')
+        . (Get-TestFunction $launcher 'Merge-NewBindings')
+        Assert-Equal 'axis input_0xbd2044f6' (Get-BindingKeyId 'axis input_lockpick_right_lr')
+        Assert-Equal 'axis input_0xbd2044f6' (Get-BindingKeyId 'axis input_0xbd2044f6')
+        Assert-Equal 'axis input_0x1aaae62a' (Get-BindingKeyId 'axis input_lockpick_right_ud')
+        Assert-Equal 'moveup' (Get-BindingKeyId 'moveup')
+        $presets = Join-Path $Bin 'presets'
+        $dir = Join-Path $temp 'lockpick-merge'
+        New-Item -ItemType Directory -Force $dir | Out-Null
+        # The shipped bindings.ini (rows by name) takes nothing from its own scheme's preset.
+        foreach ($scheme in 'default', 'classic', 'vodka') {
+            $f = Join-Path $dir "$scheme.ini"
+            Copy-Item -LiteralPath (Join-Path $presets "$scheme.ini") -Destination $f -Force
+            $r = Merge-NewBindings $f $presets
+            Assert-Equal "$scheme 0" "$scheme $($r.Count)"
+        }
+        $f = Join-Path $dir 'bindings.ini'
+        Copy-Item -LiteralPath (Join-Path $LauncherRoot 'bindings.ini') -Destination $f -Force
+        $r = Merge-NewBindings $f $presets
+        Assert-Equal '' ($r -join ',')
+        # A player's file from before (the right ring by hash) gains the four new rows, not the right ring again.
+        $old = Join-Path $dir 'old.ini'
+        [IO.File]::WriteAllLines($old, [string[]]@('# Scheme = default', 'Axis INPUT_0xBD2044F6 = Right, Left, Mouse', 'Axis INPUT_0x1AAAE62A = Down, Up, Mouse'))
+        $r = Merge-NewBindings $old $presets
+        $added = @($r | Where-Object { $_ -like 'Axis INPUT_LOCKPICK*' })
+        Assert-Equal 'Axis INPUT_LOCKPICK_SINGLE_STICK_LR,Axis INPUT_LOCKPICK_SINGLE_STICK_UD,Axis INPUT_LOCKPICK_LEFT_LR,Axis INPUT_LOCKPICK_LEFT_UD' ($added -join ',')
+        $r = Merge-NewBindings $old $presets
+        Assert-Equal 0 $r.Count
+    }
+
     Test-Case 'shortcut profiles apply to the template once per profile and hash' {
         $gameIni = Join-Path $temp 'profile-settings.ini'
         Copy-Item -LiteralPath (Get-GameSettingsTemplate) -Destination $gameIni

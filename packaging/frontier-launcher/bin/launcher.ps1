@@ -204,6 +204,19 @@ $guideDone = Join-Path $Root 'guide.done'
 
 # Back up settings once per update and add missing bindings without replacing user choices.
 $lastBuildFile = Join-Path $Root 'last-build.txt'
+function Get-BindingKeyId([string]$key) {
+    # One spelling for an action: INPUT_<NAME> and INPUT_0x<joaat of the name> (as older presets wrote the
+    # lockpick rows) are the same line, so an update adds neither beside the other.
+    if ($key -notmatch '^(.*?\binput_)(.+)$') { return $key }
+    $prefix = $Matches[1]; $rest = $Matches[2]
+    if ($rest -match '^0x[0-9a-f]{1,8}$') { return $prefix + ('0x{0:x8}' -f [Convert]::ToUInt32($rest.Substring(2), 16)) }
+    $mask = [uint64]4294967295; $h = [uint64]0
+    foreach ($c in [Text.Encoding]::ASCII.GetBytes("input_$rest")) {
+        $h = ($h + $c) -band $mask; $h = ($h + ($h -shl 10)) -band $mask; $h = $h -bxor ($h -shr 6)
+    }
+    $h = ($h + ($h -shl 3)) -band $mask; $h = $h -bxor ($h -shr 11); $h = ($h + ($h -shl 15)) -band $mask
+    $prefix + ('0x{0:x8}' -f $h)
+}
 function Merge-NewBindings([string]$file, [string]$presets) {
     # The keys of this build's scheme (bin\presets\<scheme>.ini) that bindings.ini has no line for, added at its
     # end. A line of the player's, taken out with a # in front, counts as there: their choice stays.
@@ -216,16 +229,16 @@ function Merge-NewBindings([string]$file, [string]$presets) {
     if (-not (Test-Path -LiteralPath $pf)) { return @() }
     $have = @{}
     foreach ($l in $mine) {
-        if ($l -cmatch '^\s*#?\s*([A-Za-z][A-Za-z0-9_ ]*?)\s*=') { $have[($Matches[1] -replace '\s+', ' ').ToLowerInvariant()] = $true }
+        if ($l -cmatch '^\s*#?\s*([A-Za-z][A-Za-z0-9_ ]*?)\s*=') { $have[(Get-BindingKeyId (($Matches[1] -replace '\s+', ' ').ToLowerInvariant()))] = $true }
     }
     $add = [System.Collections.Generic.List[string]]::new(); $names = @()
     foreach ($l in [IO.File]::ReadAllLines($pf)) {
         $t = ($l -split '#', 2)[0].Trim()
         if ($t -cnotmatch '^([A-Za-z][A-Za-z0-9_ ]*?)\s*=') { continue }
-        $k = ($Matches[1] -replace '\s+', ' ').ToLowerInvariant()
+        $name = $Matches[1]; $k = Get-BindingKeyId (($name -replace '\s+', ' ').ToLowerInvariant())
         if ($have.ContainsKey($k)) { continue }
         $have[$k] = $true
-        $add.Add($t); $names += $Matches[1]
+        $add.Add($t); $names += $name
     }
     if ($add.Count) {
         $out = [System.Collections.Generic.List[string]]::new(); foreach ($l in $mine) { $out.Add($l) }
