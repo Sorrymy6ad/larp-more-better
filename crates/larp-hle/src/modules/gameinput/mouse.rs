@@ -84,11 +84,21 @@ const TRUEKEYS_MOD_MARKERS: &[&str] = &[
     "native_truekeys.dll",
 ];
 
-/// Additional markers placed exclusively in the title/game directory by TrueKeys
-/// (proxy `amd_fidelityfx_loader_xbox.dll` renames the original DLL to `*_original.dll`).
-const TRUEKEYS_GAME_MARKERS: &[&str] = &[
-    "input_icons_truekeys.gfx",
-    "amd_fidelityfx_loader_xbox_original.dll",
+/// Additional markers placed exclusively in the title/game directory by TrueKeys.
+const TRUEKEYS_GAME_MARKERS: &[&str] = &["input_icons_truekeys.gfx"];
+
+/// TrueKeys loads through an `amd_fidelityfx_loader_xbox.dll` proxy that renames
+/// the real DLL to this. Any proxy mod on that DLL does the same, so it is never
+/// evidence of TrueKeys by itself: TrueKeys' own files above decide, and this
+/// one alone only logs how to force TrueKeys on (#117).
+const FFX_PROXY_ORIGINAL: &str = "amd_fidelityfx_loader_xbox_original.dll";
+
+/// TrueKeys module names, as a title import or a host DLL.
+const TRUEKEYS_MODULES: &[&str] = &[
+    "truekeys.dll",
+    "truekeys.asi",
+    "native-truekeys.dll",
+    "native_truekeys.dll",
 ];
 
 /// Parses `LARP_TRUEKEYS` (`1`/`on`/`true` forces TrueKeys keyboard passthrough;
@@ -124,28 +134,17 @@ fn dir_has_truekeys_markers(dir: &Path, include_game_markers: bool) -> bool {
 }
 
 fn truekeys_module_loaded() -> bool {
-    let named_title_dll = [
-        "amd_fidelityfx_loader_xbox_original.dll",
-        "truekeys.dll",
-        "truekeys.asi",
-        "native-truekeys.dll",
-        "native_truekeys.dll",
-    ]
-    .iter()
-    .any(|name| crate::runtime::image_named(name).is_some());
-    if named_title_dll {
+    if TRUEKEYS_MODULES
+        .iter()
+        .any(|name| crate::runtime::image_named(name).is_some())
+    {
         return true;
     }
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-        for name in [
-            "truekeys.dll",
-            "truekeys.asi",
-            "native-truekeys.dll",
-            "native_truekeys.dll",
-        ] {
+        for name in TRUEKEYS_MODULES {
             let wide: Vec<u16> = std::ffi::OsStr::new(name)
                 .encode_wide()
                 .chain(std::iter::once(0))
@@ -167,6 +166,20 @@ fn detect_truekeys_in(game_dirs: &[PathBuf], mod_dirs: &[PathBuf]) -> bool {
         return true;
     }
     mod_dirs.iter().any(|d| dir_has_truekeys_markers(d, false))
+}
+
+/// Whether a game folder holds the FidelityFX proxy's renamed original DLL.
+fn has_ffx_proxy_original(game_dirs: &[PathBuf]) -> bool {
+    game_dirs.iter().any(|d| {
+        std::fs::read_dir(d).is_ok_and(|entries| {
+            entries.flatten().any(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(FFX_PROXY_ORIGINAL))
+                    && e.path().is_file()
+            })
+        })
+    })
 }
 
 fn detect_truekeys_markers(base: usize) -> Option<bool> {
@@ -195,7 +208,14 @@ fn detect_truekeys_markers(base: usize) -> Option<bool> {
     if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
         mod_dirs.push(PathBuf::from(local).join("larp").join("mods"));
     }
-    Some(detect_truekeys_in(&game_dirs, &mod_dirs))
+    let found = detect_truekeys_in(&game_dirs, &mod_dirs);
+    if !found && has_ffx_proxy_original(&game_dirs) {
+        tracing::info!(
+            "input: {FFX_PROXY_ORIGINAL} found without TrueKeys' own files; another FidelityFX proxy mod, \
+             not TrueKeys. Set LARP_TRUEKEYS=1 if it is TrueKeys (#117)"
+        );
+    }
+    Some(found)
 }
 
 #[derive(Default)]
@@ -3023,27 +3043,51 @@ pub(super) fn clear_latched_input() {
 /// Whether key `vk` should switch mixed-input ownership back to KB+M (#66).
 ///
 /// Movement keys (WASD / configured `move_*`) switch even while continuously
-/// held; other bound game keys (or any key under TrueKeys) only switch on a
+/// held; other bound game keys (or, under TrueKeys, any key but larp's hotkeys
+/// and host keys — [`host_only_key`]) only switch on a
 /// fresh press edge so a continuously held non-movement key (e.g. push-to-talk)
 /// never flaps the input source back to KB+M whenever the pad momentarily idles.
 pub(super) fn triggers_kbm_switch(vk: u8, newly_pressed: bool, truekeys: bool) -> bool {
-    let cfg = load_config();
+    kbm_switch_for(&load_config(), vk, newly_pressed, truekeys)
+}
+
+fn kbm_switch_for(cfg: &Bindings, vk: u8, newly_pressed: bool, truekeys: bool) -> bool {
     if vk == cfg.move_up || vk == cfg.move_down || vk == cfg.move_left || vk == cfg.move_right {
         return true;
     }
     if !newly_pressed {
         return false;
     }
-    if truekeys {
-        return true;
-    }
-    cfg.presses_pad(vk, SeatContext::default())
+    let bound = cfg.presses_pad(vk, SeatContext::default())
         || (cfg.handbrake_vk != 0 && vk == cfg.handbrake_vk)
         || cfg.vehicle_pedal_keys().any(|bound| vk_matches(bound, vk))
         || cfg.horn_vks.contains(&vk)
         || cfg.radio_vks.contains(&vk)
         || cfg.headlights_vks.contains(&vk)
-        || cfg.walk_vks.contains(&vk)
+        || cfg.walk_vks.contains(&vk);
+    // Under TrueKeys every game key is TrueKeys' own (unknown to larp), so any
+    // fresh press counts, except keys that never play the game: larp's own
+    // hotkeys and system keys. A controller player opening F10 or Alt-Tabbing
+    // must not flip prompts and ownership to KB+M (#117). A key bound above
+    // (e.g. `HalfTrigger = Alt`) still switches.
+    bound || (truekeys && !host_only_key(vk))
+}
+
+/// Keys that act on larp or the host, never on the title: larp's F5/F6/F8/F10
+/// hotkeys, Alt, Win/Apps, Print Screen, Pause, Num/Scroll Lock, sleep, and the
+/// browser/media/volume keys. Caps Lock is focus by default, a game key.
+fn host_only_key(vk: u8) -> bool {
+    matches!(
+        vk,
+        0x12 | 0xA4 | 0xA5 // Alt, LAlt, RAlt
+            | 0x13 // Pause
+            | 0x2C // Print Screen
+            | 0x5B..=0x5D // LWin, RWin, Apps
+            | 0x5F // Sleep
+            | 0x74 | 0x75 | 0x77 | 0x79 // F5, F6, F8, F10 (larp hotkeys)
+            | 0x90 | 0x91 // Num Lock, Scroll Lock
+            | 0xA6..=0xB7 // browser, volume, media, launch keys
+    )
 }
 
 #[cfg(test)]
@@ -4687,6 +4731,26 @@ mod tests {
         assert_eq!(keys.iter().map(|k| k.virtual_key).collect::<Vec<_>>(), vec![b'W', b'H']);
     }
 
+    #[test]
+    fn truekeys_host_hotkeys_and_system_keys_never_switch_to_kbm() {
+        let cfg = build_bindings(&HashMap::new());
+        // Under TrueKeys an unbound game key (TrueKeys' own) switches on a fresh press only.
+        assert!(kbm_switch_for(&cfg, b'K', true, true));
+        assert!(!kbm_switch_for(&cfg, b'K', false, true));
+        assert!(!kbm_switch_for(&cfg, b'K', true, false));
+        // larp hotkeys and host keys never switch, with or without TrueKeys (#117).
+        for vk in [0x79u8, 0x74, 0x75, 0x77, 0x12, 0xA4, 0x5B, 0x5C, 0x2C, 0xAD, 0xB3, 0x90] {
+            assert!(!kbm_switch_for(&cfg, vk, true, true), "vk {vk:#04x} must not switch under TrueKeys");
+            assert!(!kbm_switch_for(&cfg, vk, true, false), "vk {vk:#04x} must not switch");
+        }
+        // Movement keeps switching while held; a bound Alt (vodka's `HalfTrigger = Alt`) still switches.
+        assert!(kbm_switch_for(&cfg, cfg.move_up, false, true));
+        assert!(kbm_switch_for(&cfg, 0x14, true, true), "Caps Lock is focus by default");
+        let alt = build_bindings(&HashMap::from([("partial_trigger".to_owned(), "Alt".to_owned())]));
+        assert!(alt.presses_pad(0x12, SeatContext::default()));
+        assert!(kbm_switch_for(&alt, 0x12, true, true));
+    }
+
     fn kept(cfg: &Bindings, held: &[u8], seat: SeatContext) -> Vec<u8> {
         let mut keys: Vec<KeyState> = held.iter().map(|&vk| ks(vk)).collect();
         cfg.strip_pad_keys(&mut keys, seat);
@@ -6215,12 +6279,15 @@ melee = Mouse4
         std::fs::write(game_dir.join("amd_fidelityfx_loader_xbox.dll"), b"stock").unwrap();
         assert!(!detect_truekeys_in(&[game_dir.clone()], &[mod_dir.clone()]));
 
-        // Each TrueKeys game-folder marker triggers detection cleanly.
-        for marker in [
-            "truekeys.ini",
-            "input_icons_truekeys.gfx",
-            "amd_fidelityfx_loader_xbox_original.dll",
-        ] {
+        // Another proxy mod on the FidelityFX loader renames the original DLL the
+        // same way TrueKeys does: that alone is not TrueKeys.
+        std::fs::write(game_dir.join(FFX_PROXY_ORIGINAL), b"proxied").unwrap();
+        let (games, mods) = (std::slice::from_ref(&game_dir), std::slice::from_ref(&mod_dir));
+        assert!(!detect_truekeys_in(games, mods));
+        assert!(has_ffx_proxy_original(games));
+
+        // Each TrueKeys game-folder marker triggers detection cleanly (beside the proxy too).
+        for marker in ["truekeys.ini", "input_icons_truekeys.gfx"] {
             let p = game_dir.join(marker);
             std::fs::write(&p, b"marker").unwrap();
             assert!(
